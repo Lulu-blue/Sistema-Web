@@ -154,6 +154,60 @@
     }
 
     /**
+     * Inscrição imobiliária do processo. O Fluxograma grava em `dados.imovel.inscricao`
+     * (a coluna `imoveis.inscricao_imovel` é outra tabela). Antes a sincronização lia
+     * `contribuinte.cpf_cnpj` primeiro e o CPF/CNPJ do contribuinte ia parar no campo da
+     * inscrição. Nunca usa o CPF/CNPJ como substituto.
+     */
+    function inscricaoDoImovel(dadosProc) {
+        const imovel = (dadosProc && dadosProc.imovel) || {};
+        return String(imovel.inscricao || imovel.inscricao_imovel || '').trim();
+    }
+
+    /** CPF/CNPJ gravado por engano no campo da inscrição (versões antigas da sincronização). */
+    function pareceCpfCnpj(valor) {
+        const txt = String(valor || '').trim();
+        if (!txt) return false;
+        const digitos = txt.replace(/\D/g, '');
+        return /[-/]/.test(txt) || (/^\d+$/.test(txt) && (digitos.length === 11 || digitos.length === 14));
+    }
+
+    /** Data/hora em dd/mm/aa no fuso de Brasília (mesmo formato do "ATENDIDO - dd/mm/aa" manual). */
+    function dataCurtaBR(valor) {
+        const dt = new Date(valor);
+        if (isNaN(dt.getTime())) return '';
+        return dt.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: '2-digit' });
+    }
+
+    /** Data/hora em YYYY-MM-DD no fuso de Brasília. */
+    function dataISOBR(valor) {
+        const dt = new Date(valor);
+        if (isNaN(dt.getTime())) return '';
+        return dt.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+    }
+
+    /**
+     * A notificação foi atendida no Fluxograma? Depois da certidão o status passa de
+     * 'atendida' para 'encerrada', então também vale a marca da certidão
+     * (dados.certidao_resolvido = 'sim') ou um 'atendida' no histórico.
+     * Devolve { data } com a data do atendimento, ou null.
+     */
+    function atendimentoDaNotificacao(notif) {
+        if (!notif) return null;
+        const status = String(notif.status || '').toLowerCase().trim();
+        const dados = notif.dados || {};
+        const historico = Array.isArray(dados.historico) ? dados.historico : [];
+        const doHistorico = historico
+            .filter(h => h && String(h.status || '').toLowerCase().trim() === 'atendida' && h.data)
+            .map(h => h.data)
+            .sort();
+        const atendida = status === 'atendida' || dados.certidao_resolvido === 'sim' || doHistorico.length > 0;
+        if (!atendida) return null;
+        // Primeira vez em que aparece como atendida; sem histórico, a última movimentação.
+        return { data: doHistorico[0] || notif.data_movimentacao || notif.updated_at || notif.created_at || new Date().toISOString() };
+    }
+
+    /**
      * Extrai exaustivamente qualquer URL (Cloudinary / PDF / HTTP) de um objeto ou lista de argumentos.
      */
     function extrairUrlCloudinary(...fontes) {
@@ -540,6 +594,7 @@
     // (numero_ar -> ar, data_recebimento_ar -> data_entrada) — limpa registros sincronizados
     // com os nomes errados em vez de deixar as duas versões penduradas em `campos`.
     const CAMPOS_LEGADOS_PARA_REMOVER = ['numero_ar', 'data_recebimento_ar'];
+    const CAMPOS_ID_COMPLETAR = ['notif_id', 'doc_id', 'auto_id', 'proc_id'];
     function calcularAtualizacaoRetroativa(camposExistentes, camposNovos) {
         let houveMudanca = false;
         const resultado = { ...(camposExistentes || {}) };
@@ -575,6 +630,21 @@
                 resultado.anexo_ar = listaAtual;
                 houveMudanca = true;
             }
+        }
+        // Identificadores do Fluxograma: a mesma NP chega por `documentos` (doc_id) e por
+        // `notificacoes` (notif_id). Sem completar o que falta, a linha criada pelo documento
+        // nunca era achada pelo notif_id e o atendimento não era marcado.
+        CAMPOS_ID_COMPLETAR.forEach(chave => {
+            if (camposNovos[chave] && !resultado[chave]) {
+                resultado[chave] = camposNovos[chave];
+                houveMudanca = true;
+            }
+        });
+        // Inscrição: troca o CPF/CNPJ gravado por engano pela inscrição real.
+        if (camposNovos.n_inscricao && camposNovos.n_inscricao !== resultado.n_inscricao
+            && (!resultado.n_inscricao || pareceCpfCnpj(resultado.n_inscricao))) {
+            resultado.n_inscricao = camposNovos.n_inscricao;
+            houveMudanca = true;
         }
         CAMPOS_LEGADOS_PARA_REMOVER.forEach(chave => {
             if (chave in resultado) {
@@ -859,45 +929,87 @@
     }
 
     /**
-     * Quando o Fluxograma já marcou a notificação como 'atendida' (o munícipe cumpriu a
-     * exigência) e o registro correspondente aqui no SEMAC ainda não está marcado, marca o
-     * campo `resposta_fiscal` e lança os 20 pontos da categoria 15 — a MESMA automação que já
-     * existe quando o fiscal muda isso manualmente em "Editar Dados" (ver a checagem de
-     * resposta_fiscal em salvarEdicaoRegistro, produtividade.js).
-     *
-     * Só age quando `resposta_fiscal` está completamente vazio: se o fiscal já escreveu
-     * qualquer coisa ali (seja "Atendido" manual, seja uma nota tipo "Em andamento"), a
-     * sincronização nunca sobrescreve — fica a cargo de quem editou. Isso também evita pontuar
-     * em dobro quando o fiscal já marcou manualmente antes desta sincronização rodar.
+     * Linha do SEMAC que corresponde a uma notificação do Fluxograma. Procura pelo notif_id e,
+     * se não achar, pelo processo (proc_id) + número da notificação. A linha criada a partir
+     * do documento da NP só tem doc_id, e antes a busca só pelo notif_id falhava.
      */
-    async function sincronizarAtendimentoNotificacao(semacClient, userId, notif, catIdCP, elegivel) {
-        if (String(notif.status || '').toLowerCase().trim() !== 'atendida') return;
-
-        const { data: registroCP } = await semacClient
+    async function localizarRegistroDaNotificacao(semacClient, userId, notif, catIdCP, qtdNotifsDoProcesso) {
+        const { data: porId } = await semacClient
             .from('controle_processual')
-            .select('id, campos')
+            .select('id, campos, numero_sequencial')
             .eq('user_id', userId)
             .eq('categoria_id', catIdCP)
             .contains('campos', { notif_id: notif.id })
-            .maybeSingle();
+            .limit(1);
+        if (porId && porId.length > 0) return porId[0];
+        if (!notif.processo_id) return null;
+
+        const { data: doProcesso } = await semacClient
+            .from('controle_processual')
+            .select('id, campos, numero_sequencial')
+            .eq('user_id', userId)
+            .eq('categoria_id', catIdCP)
+            .contains('campos', { proc_id: notif.processo_id });
+        // Linhas já ligadas a OUTRA notificação não servem.
+        const candidatas = (doProcesso || []).filter(l => !l.campos?.notif_id || l.campos.notif_id === notif.id);
+        if (candidatas.length === 0) return null;
+
+        const numeroNotif = normalizarNumeroSequencial(notif.numero);
+        if (numeroNotif) {
+            const mesmoNumero = candidatas.filter(l =>
+                normalizarNumeroSequencial(l.campos?.n_notificacao || l.numero_sequencial) === numeroNotif);
+            if (mesmoNumero.length === 1) return mesmoNumero[0];
+            if (mesmoNumero.length > 1) return null; // ambíguo: não arrisca marcar a linha errada
+        }
+        // Sem número que bata: só aceita quando não há como confundir.
+        return (qtdNotifsDoProcesso === 1 && candidatas.length === 1) ? candidatas[0] : null;
+    }
+
+    /**
+     * Quando o Fluxograma já marcou a notificação como atendida (o munícipe cumpriu a
+     * exigência) e o registro correspondente aqui no SEMAC ainda não está marcado, grava
+     * `resposta_fiscal` no mesmo formato do lançamento manual ("ATENDIDO - dd/mm/aa") e lança
+     * os 20 pontos da categoria 15, a mesma automação de "Editar Dados" (produtividade.js).
+     *
+     * Roda também para notificações antigas (fora da janela de 2 meses de revisão), porque o
+     * atendimento costuma acontecer depois disso. A pontuação segue a data do ATENDIMENTO,
+     * não a da expedição.
+     *
+     * Só age quando `resposta_fiscal` está vazio: o que o fiscal escreveu nunca é sobrescrito,
+     * e isso também evita pontuar em dobro.
+     */
+    async function sincronizarAtendimentoNotificacao(semacClient, userId, notif, catIdCP, qtdNotifsDoProcesso, limpezaMesAnteriorFeita) {
+        const atendimento = atendimentoDaNotificacao(notif);
+        if (!atendimento) return;
+
+        const registroCP = await localizarRegistroDaNotificacao(semacClient, userId, notif, catIdCP, qtdNotifsDoProcesso);
         if (!registroCP) return; // a notificação em si ainda não foi sincronizada, nada a marcar
 
         const respostaAtual = registroCP.campos?.resposta_fiscal || '';
-        if (respostaAtual) return; // já tem algo anotado (manual ou sincronização anterior) — não mexe
+        if (respostaAtual) return; // já tem algo anotado (manual ou sincronização anterior), não mexe
 
+        const dataCurta = dataCurtaBR(atendimento.data);
         await semacClient
             .from('controle_processual')
-            .update({ campos: { ...registroCP.campos, resposta_fiscal: 'Atendido (sincronização automática)' } })
+            .update({
+                campos: {
+                    ...registroCP.campos,
+                    notif_id: registroCP.campos?.notif_id || notif.id,
+                    resposta_fiscal: dataCurta ? `ATENDIDO - ${dataCurta}` : 'ATENDIDO',
+                    atendimento_sincronizado: true
+                }
+            })
             .eq('id', registroCP.id);
 
+        const elegivel = verificarElegibilidadePontuacao(atendimento.data, limpezaMesAnteriorFeita);
         if (!elegivel.pontuar) return;
 
         await inserirRegistroProdutividade(semacClient, userId, '15', 'Notificação Preliminar regularizados (atendidos)', 20, {
             notif_id: notif.id,
             n_notificacao: notif.numero || 'S/N',
             descricao: catIdCP === '1.9' ? 'Atendimento Automático (Auto de Fiscalização)' : 'Atendimento Automático (sincronização)',
-            data: new Date().toISOString().split('T')[0],
-            _created_at: notif.created_at
+            data: dataISOBR(atendimento.data),
+            _created_at: atendimento.data
         });
     }
 
@@ -1179,7 +1291,7 @@
             if (procIdsDoFiscal.length > 0) {
                 const { data: notifs, error: errN } = await buscarEmLotesPorFiltro(
                     'notificacoes',
-                    'id, numero, descricao, status, created_at, processo_id, data_vencimento',
+                    'id, numero, descricao, status, created_at, updated_at, data_movimentacao, processo_id, data_vencimento, dados',
                     'processo_id',
                     procIdsDoFiscal
                 );
@@ -1591,7 +1703,7 @@
                         proc_id: doc.processo_id,
                         n_notificacao: numSeq,
                         nome: nomeContribuinte,
-                        n_inscricao: dadosProc.contribuinte?.cpf_cnpj || dadosProc.imovel?.inscricao_imovel || '',
+                        n_inscricao: inscricaoDoImovel(dadosProc),
                         bairro: bairroImovel,
                         motivo: doc.nome_arquivo || dadosProc.motivo || dadosProc.descricao || '',
                         anexo_pdf: docUrl,
@@ -1768,6 +1880,11 @@
             // ------------------------------------------------------------------
             // PASSO 2.6: SINCRONIZAR TABELA NOTIFICACOES
             // ------------------------------------------------------------------
+            const qtdNotifsPorProcesso = {};
+            (notificacoes || []).forEach(n => {
+                if (n && n.processo_id) qtdNotifsPorProcesso[n.processo_id] = (qtdNotifsPorProcesso[n.processo_id] || 0) + 1;
+            });
+
             for (const notif of (notificacoes || [])) {
                 const statusLower = String(notif.status || '').toLowerCase().trim();
                 const isAutoInfracao = statusLower.includes('auto_infracao')
@@ -1790,14 +1907,27 @@
                     continue;
                 }
 
+                const catIdCP = isAutoFiscalizacao ? '1.9' : '1.1';
+                const qtdNotifsDoProcesso = qtdNotifsPorProcesso[notif.processo_id] || 0;
+
                 // Processo por decreto: a NP (ou o Auto de Fiscalização) nunca foi expedida, só o Auto de Infração.
+                // processoPorDecreto() também pega processo que virou AI depois; se a NP dele já
+                // está no SEMAC, o atendimento ainda precisa ser marcado.
                 if (processoPorDecreto(procDoNotif)) {
+                    if (procDoNotif.possui_decreto !== true) {
+                        await sincronizarAtendimentoNotificacao(semacClient, semacUserId, notif, catIdCP, qtdNotifsDoProcesso, limpezaMesAnteriorFeita);
+                    }
                     console.log(`[Sincronização SEMAC] 🚫 notificação ${notif.id} ignorada: processo ${procDoNotif.numero_processo || notif.processo_id} é por decreto.`);
                     continue;
                 }
 
                 const createdAt = notif.created_at;
-                if (foraDoPrazoDeRevisaoNpAi(createdAt)) continue;
+                // Notificação antiga não é mais reinserida nem revista, mas o atendimento sim:
+                // ele costuma chegar depois dos 2 meses.
+                if (foraDoPrazoDeRevisaoNpAi(createdAt)) {
+                    await sincronizarAtendimentoNotificacao(semacClient, semacUserId, notif, catIdCP, qtdNotifsDoProcesso, limpezaMesAnteriorFeita);
+                    continue;
+                }
                 const dataFormatadaBR = createdAt ? new Date(createdAt).toISOString().split('T')[0] : '';
                 const dadosProcNotif = procDoNotif.dados || {};
                 // O anexo certo (NP ou, em Meio Ambiente, Auto de Fiscalização) é o documento
@@ -1818,7 +1948,7 @@
                     proc_id: notif.processo_id,
                     n_notificacao: numSeqNotif,
                     nome: dadosProcNotif.contribuinte?.nome || '',
-                    n_inscricao: dadosProcNotif.contribuinte?.cpf_cnpj || dadosProcNotif.imovel?.inscricao_imovel || '',
+                    n_inscricao: inscricaoDoImovel(dadosProcNotif),
                     bairro: dadosProcNotif.imovel?.bairro || '',
                     motivo: notif.descricao || '',
                     anexo_pdf: notifUrl,
@@ -1829,13 +1959,12 @@
                     _created_at: createdAt
                 };
 
-                const catIdCP = isAutoFiscalizacao ? '1.9' : '1.1';
                 const catNomeCP = isAutoFiscalizacao ? 'Controle Processual: Auto de Fiscalização/Meio Ambiente' : 'Controle Processual: Notificação Preliminar';
                 if (await inserirControleProcessual(semacClient, semacUserId, fiscalNome, catIdCP, catNomeCP, numSeqNotif, ptsCP, camposCP)) {
                     inseridosControle++;
                 }
 
-                await sincronizarAtendimentoNotificacao(semacClient, semacUserId, notif, catIdCP, elegivel);
+                await sincronizarAtendimentoNotificacao(semacClient, semacUserId, notif, catIdCP, qtdNotifsDoProcesso, limpezaMesAnteriorFeita);
 
                 if (elegivel.pontuar) {
                     const camposRP = {
@@ -2047,8 +2176,13 @@
                         || dadosProc.etapa15?.anexo_pdf
                         || '';
 
-                    const dataDA = proc.created_at;
-                    const dataFormatadaBR = dataDA ? new Date(dataDA).toISOString().split('T')[0] : '';
+                    // Data da montagem para Dívida Ativa: a última atualização do processo (mesma
+                    // regra do cron-sincronizacao.js). Antes era a criação do processo, que fica
+                    // meses antes da etapa 15, e a pontuação saía quase sempre 0. O registro é
+                    // criado uma vez só, na primeira sincronização depois que o processo chega lá.
+                    // (historico_etapas teria a data exata, mas exige login no Fluxograma.)
+                    const dataDA = proc.updated_at || proc.created_at;
+                    const dataFormatadaBR = dataDA ? dataISOBR(dataDA) : '';
                     const elegivel = verificarElegibilidadePontuacao(dataDA, limpezaMesAnteriorFeita);
                     const ptsCP = elegivel.pontuar ? 100 : 0;
 

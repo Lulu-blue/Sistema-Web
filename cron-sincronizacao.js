@@ -421,7 +421,8 @@ async function rodarCronSincronizacao() {
             const possuiDecreto = doc.processos?.possui_decreto === true;
             const nomeContribuinte = dadosProc.contribuinte?.nome || '';
             const bairroImovel = dadosProc.imovel?.bairro || '';
-            const inscricaoImovel = dadosProc.contribuinte?.cpf_cnpj || dadosProc.imovel?.inscricao_imovel || '';
+            // Inscrição fica em dados.imovel.inscricao; nunca usar o CPF/CNPJ do contribuinte no lugar.
+            const inscricaoImovel = String(dadosProc.imovel?.inscricao || dadosProc.imovel?.inscricao_imovel || '').trim();
             const dataFormatadaBR = createdAt ? new Date(createdAt).toISOString().split('T')[0] : '';
 
             let semacUserId = semacUserCache[fluxoUserId] || semacUserCache[cpfLimpo];
