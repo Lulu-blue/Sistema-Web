@@ -1164,7 +1164,13 @@
                         .or(orConditions.join(','))
                 );
 
-                if (!errPerfil && resPerfis && resPerfis.length > 0) {
+                if (errPerfil) {
+                    // Normalmente: a Edge Function fluxograma-leitura não foi publicada ou está sem
+                    // o segredo FLUXOGRAMA_SERVICE_ROLE_KEY (ver PERMISSOES_SETUP.md).
+                    console.error('[Sincronização SEMAC] ❌ Não foi possível ler o Fluxograma:', errPerfil.message || errPerfil);
+                    return { sucesso: false, erro: 'Falha ao ler o Fluxograma: ' + (errPerfil.message || errPerfil) };
+                }
+                if (resPerfis && resPerfis.length > 0) {
                     perfisFluxograma = resPerfis;
                 }
             }
@@ -1202,17 +1208,8 @@
             // PASSO 1: BUSCA E DIAGNÓSTICO EM TODAS AS TABELAS DO FLUXOGRAMA
             // ------------------------------------------------------------------
             
-            // ⚠️ Verificar se o masterClient tem sessão autenticada
-            let masterAuthCheck = null;
-            try {
-                const { data: authCheck } = await masterClient.auth.getUser();
-                masterAuthCheck = authCheck?.user || null;
-            } catch(e) { /* sem sessão */ }
-            
-            console.log(`[Sincronização SEMAC] 🔑 masterClient auth.uid(): ${masterAuthCheck?.id || 'NULL (sem sessão - RLS pode bloquear!)'}`);
-            if (!masterAuthCheck) {
-                console.warn('[Sincronização SEMAC] ⚠️ ATENÇÃO: O masterClient NÃO tem sessão autenticada. Tabelas com RLS habilitado (processos, documentos, notificacoes) podem retornar 0 registros! A tabela autos_infracao tem RLS DESABILITADO, por isso funciona.');
-            }
+            // As leituras do Fluxograma passam pela Edge Function `fluxograma-leitura` (ver
+            // protecao.js), que confere o login do SEMAC e só devolve os processos do fiscal.
 
             // 1.1 Processos do Fiscal
             let procsFiscal = [];
@@ -1328,23 +1325,16 @@
             // LOG DE DIAGNÓSTICO VISÍVEL NO CONSOLE
             console.log(`[Sincronização SEMAC] 🔍 DIAGNÓSTICO DAS TABELAS DO FLUXOGRAMA (Fiscal: ${fiscalNome}):`);
             console.table({
-                '1. Tabela processos (RLS=ON)': { Encontrados: todosProcessosDoFiscal.length, RLS: 'HABILITADO' },
-                '2. Tabela documentos (RLS=ON)': { Encontrados: documentos.length, RLS: 'HABILITADO' },
-                '3. Tabela autos_infracao (RLS=OFF)': { Encontrados: autosTabela.length, RLS: 'DESABILITADO' },
-                '4. Tabela notificacoes (RLS=ON)': { Encontrados: notificacoes.length, RLS: 'HABILITADO' }
+                '1. processos': { Encontrados: todosProcessosDoFiscal.length },
+                '2. documentos': { Encontrados: documentos.length },
+                '3. autos_infracao': { Encontrados: autosTabela.length },
+                '4. notificacoes': { Encontrados: notificacoes.length }
             });
 
             if (houveTimeoutNoFluxograma) {
                 console.warn('⏱️ [Sincronização SEMAC] Alguma consulta ao Fluxograma estourou o tempo limite (Postgres 57014). Isso acontece quando processos.dados ou documentos.url guardam arquivos em base64 de vários MB — a leitura foi feita em lotes menores e os registros grandes demais foram pulados. Solução definitiva: gravar no Fluxograma apenas o link do arquivo (Cloudinary/Storage), não o base64.');
             }
 
-            if (!houveTimeoutNoFluxograma && todosProcessosDoFiscal.length === 0 && documentos.length === 0 && autosTabela.length > 0) {
-                console.error('🚨🚨🚨 [Sincronização SEMAC] PROBLEMA DE RLS DETECTADO! A tabela autos_infracao (RLS=OFF) retorna dados, mas processos e documentos (RLS=ON) não. O masterClient está usando a anon key SEM sessão autenticada, e as políticas RLS bloqueiam o acesso. SOLUÇÃO: No banco Fluxograma, adicione políticas de leitura anônima SOMENTE nestas 3 tabelas (contribuintes/imoveis não precisam — os dados de contribuinte/imóvel já vêm embutidos em processos.dados):\n' +
-                    "CREATE POLICY \"anon_read_processos\" ON processos FOR SELECT TO anon USING (true);\n" +
-                    "CREATE POLICY \"anon_read_documentos\" ON documentos FOR SELECT TO anon USING (true);\n" +
-                    "CREATE POLICY \"anon_read_notificacoes\" ON notificacoes FOR SELECT TO anon USING (true);\n" +
-                    "(NÃO use ALTER TABLE ... DISABLE ROW LEVEL SECURITY — isso desliga toda a proteção da tabela, não só a leitura.)");
-            }
 
             // Dados de contribuinte/imóvel vêm de dentro de `processos.dados` (JSON já carregado
             // em processosPorId acima) — de propósito NÃO consultamos as tabelas `contribuintes`
@@ -2282,6 +2272,10 @@
                     }
                 }
             });
+        } else {
+            // Já rodou hoje neste navegador. Para forçar de novo (ex.: depois de uma correção),
+            // rode no console: executarSincronizacaoDiaria()
+            console.log(`[Sincronização SEMAC] ⏭️ Sincronização automática já feita hoje (${HOJE}) neste navegador. Para rodar de novo: executarSincronizacaoDiaria()`);
         }
     }
 

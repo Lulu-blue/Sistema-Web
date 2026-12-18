@@ -27,7 +27,62 @@ const supabaseMaster = supabase.createClient(MASTER_FLUXOGRAMA_URL, MASTER_FLUXO
 
 window.MASTER_FLUXOGRAMA_URL = MASTER_FLUXOGRAMA_URL;
 window.MASTER_FLUXOGRAMA_KEY = MASTER_FLUXOGRAMA_KEY;
-window.supabaseMaster = supabaseMaster;
+
+// =============================================
+// LEITURA DO FLUXOGRAMA PELO SERVIDOR
+// =============================================
+// Desde 03/12/2026 o Fluxograma exige login para ler perfis, processos, notificações e
+// documentos, e a chave pública acima não lê mais nada disso. As leituras passam pela
+// Edge Function `fluxograma-leitura` (supabase/functions/fluxograma-leitura), que confere o
+// login do SEMAC e o cargo e só devolve o que a pessoa pode ver.
+//
+// window.supabaseMaster continua com a mesma cara do supabase-js
+// (from().select().in().eq()... e await), então sincronizacao-cron.js, apuracao-dados.js e
+// limpeza-sincronizacao.js não mudam. As funções de numeração (.rpc) seguem direto no
+// Fluxograma, como antes.
+function criarLeitorFluxogramaViaServidor(clienteDireto) {
+    const METODOS = ['select', 'in', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'is', 'or', 'order', 'limit', 'range', 'single', 'maybeSingle'];
+
+    async function executar(tabela, ops) {
+        try {
+            const { data, error } = await supabaseClient.functions.invoke('fluxograma-leitura', { body: { tabela, ops } });
+            if (error) {
+                // Erro HTTP da função: tenta ler a mensagem que ela mandou.
+                try {
+                    const corpo = await error.context.json();
+                    if (corpo && corpo.error) return { data: null, error: corpo.error };
+                } catch (e) { /* sem corpo JSON */ }
+                return { data: null, error: { message: error.message || String(error), status: (error.context && error.context.status) || 500 } };
+            }
+            return { data: data ? data.data : null, error: data ? data.error : null };
+        } catch (e) {
+            return { data: null, error: { message: (e && e.message) || String(e), status: 500 } };
+        }
+    }
+
+    function consulta(tabela) {
+        const ops = [];
+        const q = {};
+        METODOS.forEach(m => {
+            q[m] = (...args) => {
+                // select(colunas, { count, head }): só as colunas vão para o servidor
+                ops.push({ m, a: m === 'select' ? [args[0] === undefined ? '*' : args[0]] : args });
+                return q;
+            };
+        });
+        q.then = (ok, falha) => executar(tabela, ops).then(ok, falha);
+        return q;
+    }
+
+    return {
+        from: consulta,
+        rpc: (...args) => clienteDireto.rpc(...args),
+        // Não há sessão no Fluxograma: o login conferido é o do SEMAC, dentro da função.
+        auth: { getUser: async () => ({ data: { user: null }, error: null }) }
+    };
+}
+
+window.supabaseMaster = criarLeitorFluxogramaViaServidor(supabaseMaster);
 
 // Mapeamento central de categorias SEMAC -> Categoria Mestre Fluxograma
 const MAPA_CATEGORIAS_MESTRE = {

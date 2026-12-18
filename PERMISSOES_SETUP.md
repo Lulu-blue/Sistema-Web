@@ -4298,3 +4298,53 @@ GRANT EXECUTE ON FUNCTION public.sincronizar_rp_equipe(uuid, text, text, integer
 > Depende da constraint `UNIQUE (user_id, categoria_id, origem_unica)` já criada no Passo 5 da migração de "Prevenção de registros duplicados" (`ux_controle_processual_origem` / `ux_registros_produtividade_origem`), mais acima neste arquivo. Aplique esta migração depois daquela.
 
 Não foi preciso criar nenhuma policy RLS nova: a tabela `tarefas` já tem uma policy permissiva de UPDATE que cobre qualquer usuário autenticado (a mesma usada hoje por `alterarStatusTarefa`, que também faz um `UPDATE` direto do cliente sem RPC) — a regra de "só criador/responsável" é garantida no `assets/js/tarefas.js` (`window.arquivarTarefa`), buscando `criado_por` e `tarefa_responsaveis` antes de permitir a ação, do mesmo jeito que `alterarStatusTarefa` já faz pra mudança de status.
+
+---
+
+## 🆕 Edge Function `fluxograma-leitura` (leitura do Fluxograma com login, Dezembro/2026)
+
+Em 03/12/2026 o Fluxograma passou a exigir login para ler perfis, processos, notificações e documentos (`Fluxograma/fechar_acesso_anonimo.sql`). O SEMAC lia tudo isso com a chave pública, sem login, e a sincronização parou para todos os fiscais. O sintoma era a mensagem *"CPF não encontrado no Fluxograma"*.
+
+Agora essas leituras passam pela Edge Function [`supabase/functions/fluxograma-leitura/index.ts`](supabase/functions/fluxograma-leitura/index.ts), publicada no projeto **SEMAC**. Ela confere o login e o cargo e lê o Fluxograma com a chave secreta, que nunca chega ao navegador.
+
+| Cargo | O que recebe |
+|---|---|
+| **Fiscal** | Só os próprios processos, com seus documentos, notificações e autos. Recebe o perfil próprio e o do co-assinante completos; dos demais perfis, só id e nome. |
+| **Secretário(a), Diretor(a) de MA, Gerente e Administrativo(a) de Posturas** | Processos e perfis (só id e nome), para a Apuração de Dados. |
+| **Outros cargos** | Nada. |
+
+### Publicar (uma vez)
+
+**1. Pegar a chave secreta do Fluxograma**
+- No projeto **Fluxograma** (`mqjlbgbbvesyagwxqgox`), abra Settings → API Keys.
+- Copie a chave `service_role`, ou uma *secret key* `sb_secret_...`.
+- Não coloque essa chave em nenhum arquivo do site.
+
+**2. Cadastrar o segredo no SEMAC**
+- No projeto **SEMAC** (`marmpnusgmbjphffaynr`), abra Edge Functions → Secrets.
+- Crie `FLUXOGRAMA_SERVICE_ROLE_KEY` com a chave do item 1.
+
+**3. Publicar a função**, por um dos dois caminhos:
+- **Pelo painel:** Edge Functions → Deploy a new function → Via Editor.
+  - Nome: `fluxograma-leitura`.
+  - Cole o conteúdo de `index.ts` e publique.
+  - Depois, nas configurações da função, **desligue "Verify JWT"**. O login já é conferido dentro da função.
+- **Pelo terminal (Supabase CLI):**
+  ```bash
+  supabase login
+  supabase link --project-ref marmpnusgmbjphffaynr
+  supabase functions deploy fluxograma-leitura --no-verify-jwt
+  ```
+
+**4. Testar**
+- Entre no SEMAC como fiscal.
+- Abra o console do navegador (F12) e rode `executarSincronizacaoDiaria()`.
+- Deve aparecer *"Usuário identificado com sucesso"* e a tabela com os processos encontrados.
+
+### Se der erro
+- **"Falha ao ler o Fluxograma: ... non-2xx"** ou **"Failed to send a request"**: a função não foi publicada com o nome `fluxograma-leitura`.
+- **"falta o segredo FLUXOGRAMA_SERVICE_ROLE_KEY"**: o item 2 não foi feito.
+- **"Não autenticado no SEMAC"** logo após publicar: confira se "Verify JWT" está desligado.
+- **"CPF não encontrado"** com a função funcionando: o CPF do fiscal é diferente nos dois sistemas. Pode ser só no `profiles.cpf` do Fluxograma, já que o e-mail de login do SEMAC é `<cpf>@email.com`.
+
+> As funções de numeração (`reservar_numero`, `_numero_existe_em_uso`) continuam sendo chamadas direto no Fluxograma, como antes.
